@@ -19,7 +19,7 @@ func validTypes() []Type {
 }
 
 func validCategories() []string {
-	return []string{"auth", "iam", "resource", "secret", "task", "runner", "system", "audit"}
+	return []string{"auth", "iam", "resource", "secret", "task", "workflow", "runner", "system", "audit"}
 }
 
 type Outcome string
@@ -36,6 +36,7 @@ const (
 	ReasonNone                     Reason = ""
 	ReasonInvalidCredentials       Reason = "invalid_credentials"
 	ReasonUserNotFound             Reason = "user_not_found"
+	ReasonAccountConflict          Reason = "account_conflict"
 	ReasonMethodDisabled           Reason = "method_disabled"
 	ReasonProviderError            Reason = "provider_error"
 	ReasonInvalidState             Reason = "invalid_state"
@@ -53,19 +54,17 @@ const (
 	ReasonActivationFailed         Reason = "activation_failed"
 	ReasonSecretFailed             Reason = "secret_failed"
 	ReasonInventoryFailed          Reason = "inventory_failed"
-	ReasonSetupFailed              Reason = "setup_failed"
-	ReasonRestoreFailed            Reason = "restore_failed"
 	ReasonInvalidRegistrationToken Reason = "invalid_registration_token"
 	ReasonInvalidStatus            Reason = "invalid_status"
 )
 
 func knownReasons() []Reason {
 	return []Reason{
-		ReasonInvalidCredentials, ReasonUserNotFound, ReasonMethodDisabled, ReasonProviderError,
+		ReasonInvalidCredentials, ReasonUserNotFound, ReasonAccountConflict, ReasonMethodDisabled, ReasonProviderError,
 		ReasonInvalidState, ReasonInternalError, ReasonInvalidPasscode, ReasonInvalidRecoveryCode,
 		ReasonCodeExpired, ReasonTooManyAttempts, ReasonTokenUnknown, ReasonTokenExpired,
 		ReasonForbidden, ReasonCrossOrigin, ReasonInvalidCurrentPassword, ReasonLastOwner,
-		ReasonActivationFailed, ReasonSecretFailed, ReasonInventoryFailed, ReasonSetupFailed, ReasonRestoreFailed,
+		ReasonActivationFailed, ReasonSecretFailed, ReasonInventoryFailed,
 		ReasonInvalidRegistrationToken, ReasonInvalidStatus,
 	}
 }
@@ -85,27 +84,36 @@ type AuthMethod string
 const (
 	AuthSession  AuthMethod = "session"
 	AuthAPIToken AuthMethod = "api_token"
+	AuthMCPToken AuthMethod = "mcp_token"
 )
 
 const (
 	TargetUser                  = "user"
 	TargetAPIToken              = "api_token"
+	TargetMCPToken              = "mcp_token"
 	TargetRoute                 = "route"
 	TargetRole                  = "role"
 	TargetGlobalRole            = "global_role"
 	TargetProjectRoleDefinition = "project_role_definition"
 	TargetTemplatePermission    = "template_permission"
+	TargetWorkflowPermission    = "workflow_permission"
 	TargetRoleMapping           = "role_mapping"
 	TargetLicense               = "license"
 	TargetProject               = "project"
 	TargetInventory             = "inventory"
+	TargetInventoryHost         = "inventory_host"
+	TargetInventoryGroup        = "inventory_group"
+	TargetInventorySource       = "inventory_source"
 	TargetRepository            = "repository"
 	TargetTemplate              = "template"
 	TargetSchedule              = "schedule"
 	TargetIntegration           = "integration"
 	TargetIntegrationMatcher    = "integration_matcher"
 	TargetIntegrationExtractor  = "integration_extractor"
-	TargetIntegrationAlias      = "integration_alias"
+	TargetIntegrationAlias      = "integration_alias" // Deprecated: aliases belong to endpoints since 2.21.14.
+	TargetEndpoint              = "endpoint"
+	TargetEndpointAlias         = "endpoint_alias"
+	TargetIntegrationGroup      = "integration_group"
 	TargetHostConfig            = "host_config"
 	TargetWorkflow              = "workflow"
 	TargetEnvironment           = "environment"
@@ -121,6 +129,7 @@ const (
 	ComponentReconciler = "reconciler"
 	ComponentServer     = "server"
 	ComponentRetention  = "retention"
+	ComponentWorkflow   = "workflow"
 )
 
 // Equal to db.IdentityTypeLdap and db.IdentityTypeOidc.

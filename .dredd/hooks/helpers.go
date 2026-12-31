@@ -55,6 +55,11 @@ func truncateAll() {
 		"task",
 		"session",
 		"project__environment",
+		"project__inventory_group_child",
+		"project__inventory_group_host",
+		"project__inventory_group",
+		"project__inventory_host",
+		"project__inventory_source",
 		"project__inventory",
 		"project__repository",
 		"project__template",
@@ -67,6 +72,9 @@ func truncateAll() {
 		"project__integration",
 		"project__integration_extract_value",
 		"project__integration_matcher",
+		"project__integration_group",
+		"project__endpoint_alias",
+		"project__endpoint",
 		"project__workflow_approval",
 		"project__workflow_run",
 		"project__workflow_edge",
@@ -191,6 +199,40 @@ func addUser() *db.User {
 }
 
 // addGlobalRole creates a global role that grants the audit log, so that it can be assigned to a user.
+func addTemplatePerm() int {
+	role, err := store.GetSharedRoleBySlug("task_runner")
+	if err != nil {
+		panic(err)
+	}
+	perm, err := store.CreateTemplateRole(db.TemplateRolePerm{
+		ProjectID:   userProject.ID,
+		TemplateID:  templateID,
+		RoleID:      role.ID,
+		Permissions: db.CanRunProjectTasks,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return perm.ID
+}
+
+func addWorkflowPerm() int {
+	role, err := store.GetSharedRoleBySlug("task_runner")
+	if err != nil {
+		panic(err)
+	}
+	perm, err := store.CreateWorkflowRole(db.WorkflowRolePerm{
+		ProjectID:   userProject.ID,
+		WorkflowID:  workflowID,
+		RoleID:      role.ID,
+		Permissions: db.CanRunWorkflows,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return perm.ID
+}
+
 func addGlobalRole() *db.GlobalRole {
 	uid := getUUID()
 	role, err := globalRoleStore.CreateGlobalRole(db.GlobalRole{
@@ -248,8 +290,9 @@ func addInvite() *db.ProjectInvite {
 }
 
 func addSchedule() *db.Schedule {
+	tplID := int(templateID)
 	schedule, err := store.CreateSchedule(db.Schedule{
-		TemplateID: int(templateID),
+		TemplateID: &tplID,
 		CronFormat: "* * * 1 *",
 		ProjectID:  userProject.ID,
 	})
@@ -284,9 +327,48 @@ func addTask() *db.Task {
 	return &t
 }
 
+func addEndpoint() *db.Endpoint {
+	endpoint, err := store.CreateEndpoint(db.Endpoint{
+		ProjectID: userProject.ID,
+		Name:      "Test Endpoint",
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	return &endpoint
+}
+
+func addEndpointAlias(endpointID int) db.EndpointAlias {
+	alias, err := store.CreateEndpointAlias(db.EndpointAlias{
+		Alias:      "ITA-" + getUUID(),
+		ProjectID:  userProject.ID,
+		EndpointID: endpointID,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	return alias
+}
+
+func addIntegrationGroup() *db.IntegrationGroup {
+	group, err := store.CreateIntegrationGroup(db.IntegrationGroup{
+		ProjectID:  userProject.ID,
+		Name:       "Test Integration Group",
+		EndpointID: endpointID,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	return &group
+}
+
 func addIntegration() *db.Integration {
 	integration, err := store.CreateIntegration(db.Integration{
 		ProjectID:  userProject.ID,
+		GroupID:    integrationGroupID,
 		Name:       "Test Integration",
 		TemplateID: &templateID,
 	})
@@ -295,19 +377,6 @@ func addIntegration() *db.Integration {
 	}
 
 	return &integration
-}
-
-func addIntegrationAlias(integrationID *int) db.IntegrationAlias {
-	alias, err := store.CreateIntegrationAlias(db.IntegrationAlias{
-		Alias:         "ITA-" + getUUID(),
-		ProjectID:     userProject.ID,
-		IntegrationID: integrationID,
-	})
-	if err != nil {
-		panic(err)
-	}
-
-	return alias
 }
 
 func addIntegrationExtractValue() *db.IntegrationExtractValue {
@@ -401,10 +470,14 @@ func addWorkflow() *db.WorkflowTemplate {
 }
 
 func addWorkflowRun() *db.WorkflowRun {
+	return addWorkflowRunWithStatus(db.WorkflowRunRunning)
+}
+
+func addWorkflowRunWithStatus(status db.WorkflowRunStatus) *db.WorkflowRun {
 	run, err := workflowStore.CreateWorkflowRun(db.WorkflowRun{
 		ProjectID:          userProject.ID,
 		WorkflowTemplateID: workflowID,
-		Status:             db.WorkflowRunRunning,
+		Status:             status,
 		Start:              new(tz.Now()),
 	})
 	if err != nil {
@@ -444,7 +517,7 @@ func addWorkflowApproval() *db.WorkflowApproval {
 
 // Token Handling
 func addToken(tok string, user int) {
-	_, err := store.CreateAPIToken(db.APIToken{
+	_, err := store.CreateAPIToken(db.APITokenTypeAPI, db.APIToken{
 		ID:      tok,
 		Created: tz.Now(),
 		UserID:  user,
@@ -467,6 +540,23 @@ func isProBuild() bool {
 // implementation enables them only for an active PRO plan, which the Dredd stand does not have.
 func globalRolesEnabled() bool {
 	return proFeatures.GetFeatures(&db.User{}, "").GlobalRolesManagement
+}
+
+// customRolesEnabled reports whether the server under test lets the test user write object grants: the PRO
+// implementation enables them only for an active Enterprise plan, which the Dredd stand does not have.
+func customRolesEnabled() bool {
+	return proFeatures.GetFeatures(&db.User{}, "").CustomRolesManagement
+}
+
+// hostsEnabled reports whether the server under test offers the hosts registry.
+func hostsEnabled() bool {
+	return proFeatures.GetFeatures(&db.User{}, "").Hosts
+}
+
+// integrationHistoryEnabled reports whether the server under test lets the test user read the integration call
+// history: the PRO implementation enables it only for an active PRO plan, which the Dredd stand does not have.
+func integrationHistoryEnabled() bool {
+	return proFeatures.GetFeatures(&db.User{}, "").IntegrationHistory
 }
 
 // HELPERS

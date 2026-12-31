@@ -610,6 +610,7 @@ func applyDBPersistedTaskSnapshot(dst *db.Task, src db.Task) {
 	dst.CommitHash = src.CommitHash
 	dst.CommitMessage = src.CommitMessage
 	dst.Artifacts = src.Artifacts
+	dst.EffectiveInventoryID = src.EffectiveInventoryID
 }
 
 // StoreRemoteTaskOutputs validates and persists the outputs document a runner
@@ -641,6 +642,37 @@ func (p *TaskPool) StoreRemoteTaskOutputs(tsk *TaskRunner, document string) erro
 	}
 	tsk.Task.Artifacts = normalized
 
+	return nil
+}
+
+// StoreTaskHosts persists the per-host stats document of a task.
+func (p *TaskPool) StoreTaskHosts(tsk *TaskRunner, document string) error {
+	hosts, err := parseHostsDocument(document, tsk.Task.ProjectID, tsk.Task.ID)
+	if err != nil {
+		return err
+	}
+
+	// A task started before the inventory was recorded falls back to the current one.
+	inventoryID := tsk.Task.EffectiveInventoryID
+	if inventoryID == nil && tsk.Inventory.ID != 0 {
+		inventoryID = &tsk.Inventory.ID
+	}
+
+	// What a build adds around the rows is secondary: its failure must not lose them.
+	hostIDs, err := p.ansibleTaskRepo.RecordTaskHosts(tsk.Task.ProjectID, tsk.Task.ID, hosts)
+	if err != nil {
+		log.WithError(err).WithFields(log.Fields{"task_id": tsk.Task.ID, "context": "task_hosts"}).Error("failed to record the task hosts")
+	}
+
+	if err = p.store.ReplaceAnsibleTaskHosts(tsk.Task.ProjectID, tsk.Task.ID, hosts, hostIDs); err != nil {
+		return err
+	}
+
+	if inventoryID != nil {
+		if err = p.ansibleTaskRepo.LinkInventoryHosts(tsk.Task.ProjectID, tsk.Task.ID, *inventoryID, hosts, hostIDs); err != nil {
+			log.WithError(err).WithFields(log.Fields{"task_id": tsk.Task.ID, "context": "task_hosts"}).Error("failed to link the task hosts to the inventory")
+		}
+	}
 	return nil
 }
 
@@ -1264,6 +1296,10 @@ func (p *TaskPool) AddTaskFrom(
 
 	err = taskObj.ValidateNewTask(tpl)
 	if err != nil {
+		return
+	}
+
+	if err = p.validateRetry(taskObj, tpl); err != nil {
 		return
 	}
 

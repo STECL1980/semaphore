@@ -1,15 +1,17 @@
 import './setup';
 import { expect } from 'chai';
+import { h } from 'vue';
 import { mount } from '@vue/test-utils';
 import ItemFormBase from '@/components/ItemFormBase';
 import mockAxios, { httpError } from './helpers/axiosMock';
 
 let formValid = true;
 
+// v-form of Vuetify 3: validate() resolves to { valid }.
 const FormStub = {
-  render: (h) => h('form'),
+  render: () => h('form'),
   methods: {
-    validate: () => formValid,
+    validate: async () => ({ valid: formValid }),
     resetValidation: () => {},
   },
 };
@@ -17,8 +19,8 @@ const FormStub = {
 const Host = {
   mixins: [ItemFormBase],
   components: { FormStub },
-  render(h) {
-    return h('div', [h('form-stub', { ref: 'form' })]);
+  render() {
+    return h('div', [h(FormStub, { ref: 'form' })]);
   },
   methods: {
     getItemsUrl() {
@@ -37,8 +39,8 @@ async function flush() {
   await new Promise((resolve) => { setTimeout(resolve, 0); });
 }
 
-function mountHost(propsData) {
-  return mount(Host, { propsData: { projectId: 7, ...propsData } });
+function mountHost(props) {
+  return mount(Host, { props: { projectId: 7, ...props } });
 }
 
 describe('ItemFormBase mixin', () => {
@@ -71,6 +73,44 @@ describe('ItemFormBase mixin', () => {
     expect(http.requests[0].method).to.equal('get');
     expect(http.requests[0].url).to.equal('/api/project/7/keys/3');
     expect(wrapper.vm.item).to.deep.equal({ id: 3, name: 'deploy key' });
+  });
+
+  it('drops the answer for an item the form no longer shows', async () => {
+    const answers = {};
+    http.respond((config) => new Promise((resolve) => { answers[config.url] = resolve; }));
+    const wrapper = mountHost({ itemId: 3 });
+    await flush();
+
+    await wrapper.setProps({ itemId: 4, needReset: true });
+    await flush();
+    answers['/api/project/7/keys/4']({ id: 4, name: 'four' });
+    await flush();
+    answers['/api/project/7/keys/3']({ id: 3, name: 'three' });
+    await flush();
+
+    expect(wrapper.vm.item).to.deep.equal({ id: 4, name: 'four' });
+  });
+
+  it('drops a late answer and a late error of an earlier load of the same item', async () => {
+    const answers = [];
+    http.respond(() => new Promise((resolve, reject) => { answers.push({ resolve, reject }); }));
+    const wrapper = mountHost({ itemId: 3 });
+    await flush();
+    await wrapper.setProps({ needReset: true });
+    await flush();
+    await wrapper.setProps({ needReset: false });
+    await wrapper.setProps({ needReset: true });
+    await flush();
+
+    answers[2].resolve({ id: 3, name: 'new' });
+    await flush();
+    answers[0].resolve({ id: 3, name: 'old' });
+    answers[1].reject(httpError(500, { error: 'late' }));
+    await flush();
+
+    expect(wrapper.vm.item).to.deep.equal({ id: 3, name: 'new' });
+    expect(wrapper.vm.formError).to.equal(null);
+    expect(wrapper.emitted().error).to.equal(undefined);
   });
 
   it('reports a load error through formError and the error event', async () => {
@@ -159,7 +199,7 @@ describe('ItemFormBase mixin', () => {
       },
     };
     http.respond(() => ({ id: 1 }));
-    const wrapper = mount(HookedHost, { propsData: { projectId: 7, itemId: 'new' } });
+    const wrapper = mount(HookedHost, { props: { projectId: 7, itemId: 'new' } });
     await flush();
 
     await wrapper.vm.save();

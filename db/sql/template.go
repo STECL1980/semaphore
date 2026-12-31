@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/go-gorp/gorp/v3"
 	"github.com/semaphoreui/semaphore/db"
 	"github.com/semaphoreui/semaphore/pkg/common_errors"
 	log "github.com/sirupsen/logrus"
@@ -81,7 +82,19 @@ func (d *SqlDb) CreateTemplate(tmpl db.Template) (db.Template, error) {
 		return db.Template{}, err
 	}
 
-	tmplId, err := d.insert("id", query, args...)
+	// One transaction: a workspace template is never stored with a default
+	// workspace it is not attached to
+	var tmplId int
+	err = d.mcpTx(func(tx *gorp.Transaction) (e error) {
+		if tmplId, e = d.connection.InsertTx(tx, "id", query, args...); e != nil {
+			return
+		}
+
+		created := tmpl
+		created.ID = tmplId
+
+		return d.attachDefaultWorkspaceTx(tx, created)
+	})
 	if err != nil {
 		return db.Template{}, err
 	}
@@ -154,7 +167,15 @@ func (d *SqlDb) UpdateTemplate(tmpl db.Template) error {
 		return err
 	}
 
-	_, err = d.exec(query, args...)
+	// The write holds the row of the template, so a detach of the workspace
+	// the template is saved with comes before this save or after it
+	err = d.mcpTx(func(tx *gorp.Transaction) error {
+		if _, e := d.execTx(tx, query, args...); e != nil {
+			return e
+		}
+
+		return d.attachDefaultWorkspaceTx(tx, tmpl)
+	})
 	if err != nil {
 		return err
 	}
@@ -299,6 +320,11 @@ func (d *SqlDb) getTemplates(
 
 	q := sq.Select(fields...).From("project__template pt")
 
+	if filtered(filter.Viewer) {
+		where, args := visibleTemplatesWhere(projectID, filter.Viewer.UserID, "pt")
+		q = q.Where(where, args...)
+	}
+
 	if filter.App != nil {
 		q = q.Where("pt.app=?", *filter.App)
 	}
@@ -401,7 +427,8 @@ func (d *SqlDb) getTemplates(
 	}
 
 	var tasks []db.TaskWithTpl
-	err = d.getTasks(projectID, nil, nil, taskIDs, db.RetrieveQueryParams{}, &tasks)
+	// The viewer filter leaves out a build task the member may not read.
+	err = d.getTasks(projectID, nil, nil, taskIDs, db.RetrieveQueryParams{TaskFilter: &db.TaskFilter{Viewer: filter.Viewer}}, &tasks)
 
 	if err != nil {
 		return
@@ -604,6 +631,15 @@ func (d *SqlDb) CreateTemplateRole(role db.TemplateRolePerm) (newRole db.Templat
 	}
 	if available == 0 {
 		err = &common_errors.ValidationError{Message: "Role is not available in this project"}
+		return
+	}
+	granted, err := d.Sql().SelectInt(d.PrepareQuery(
+		"select count(*) from project__template_role where template_id=? and role_id=?"), role.TemplateID, role.RoleID)
+	if err != nil {
+		return
+	}
+	if granted > 0 {
+		err = &common_errors.ValidationError{Message: "Role already has permissions on this template"}
 		return
 	}
 

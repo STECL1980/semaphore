@@ -1,6 +1,7 @@
 package projects
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/semaphoreui/semaphore/api/helpers"
 	"github.com/semaphoreui/semaphore/db"
+	"github.com/semaphoreui/semaphore/pkg/common_errors"
 	"github.com/semaphoreui/semaphore/pro_interfaces"
 	"github.com/semaphoreui/semaphore/services/audit"
 	projectService "github.com/semaphoreui/semaphore/services/project"
@@ -30,17 +32,25 @@ func NewBackupController(workflowStore db.WorkflowManager, subscription pro_inte
 }
 
 // workflowIntegrationsAllowed refuses, before anything is created, a backup
-// holding an integration that starts a workflow when the user lacks the
-// workflow_integrations_management feature. The answer is written on refusal.
+// holding an integration or a schedule that starts a workflow when the user
+// lacks the matching feature (workflow_integrations_management,
+// workflow_schedules_management). The answer is written on refusal.
 func (c *BackupController) workflowIntegrationsAllowed(w http.ResponseWriter, r *http.Request, user *db.User, backup *projectService.BackupFormat) bool {
-	runsWorkflow := false
+	integrationRunsWorkflow := false
 	for _, integration := range backup.Integration {
 		if integration.Workflow != nil {
-			runsWorkflow = true
+			integrationRunsWorkflow = true
 			break
 		}
 	}
-	if !runsWorkflow {
+	scheduleRunsWorkflow := false
+	for _, schedule := range backup.Schedules {
+		if schedule.Workflow != nil {
+			scheduleRunsWorkflow = true
+			break
+		}
+	}
+	if !integrationRunsWorkflow && !scheduleRunsWorkflow {
 		return true
 	}
 
@@ -52,8 +62,42 @@ func (c *BackupController) workflowIntegrationsAllowed(w http.ResponseWriter, r 
 		helpers.WriteErrorStatus(w, "Failed to read the subscription plan", http.StatusInternalServerError)
 		return false
 	}
-	if !features.WorkflowIntegrationsManagement {
+	if integrationRunsWorkflow && !features.WorkflowIntegrationsManagement {
 		helpers.WriteErrorStatus(w, workflowIntegrationsProOnly, http.StatusForbidden)
+		return false
+	}
+	if scheduleRunsWorkflow && !features.WorkflowSchedulesManagement {
+		helpers.WriteErrorStatus(w, workflowSchedulesProOnly, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// workflowGrantsAllowed refuses, before anything is created, a backup holding
+// a workflow grant when the user lacks the custom roles feature, like the
+// workflow permissions API does. The answer is written on refusal.
+func (c *BackupController) workflowGrantsAllowed(w http.ResponseWriter, r *http.Request, user *db.User, backup *projectService.BackupFormat) bool {
+	granted := false
+	for _, workflow := range backup.Workflows {
+		if len(workflow.Roles) > 0 {
+			granted = true
+			break
+		}
+	}
+	if !granted {
+		return true
+	}
+
+	features, err := c.pro.features(user)
+	if err != nil {
+		log.WithFields(log.Fields{
+			"context": "backup_api",
+		}).WithError(err).Error("Failed to read the subscription plan")
+		helpers.WriteErrorStatus(w, "Failed to read the subscription plan", http.StatusInternalServerError)
+		return false
+	}
+	if !features.CustomRolesManagement {
+		helpers.WriteErrorStatus(w, workflowPermsEnterpriseOnly, http.StatusForbidden)
 		return false
 	}
 	return true
@@ -123,7 +167,7 @@ func (c *BackupController) Restore(w http.ResponseWriter, r *http.Request) {
 		log.WithFields(log.Fields{
 			"context": "backup_api",
 		}).WithError(err).Error("failed to verify backup")
-		helpers.WriteError(w, err)
+		helpers.WriteErrorStatus(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -131,59 +175,59 @@ func (c *BackupController) Restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var p *db.Project
-	p, err := backup.Restore(*user, store, c.workflowStore)
+	if !c.workflowGrantsAllowed(w, r, user, &backup) {
+		return
+	}
 
+	p, err := backup.Restore(*user, store, c.workflowStore)
 	if err != nil {
 		log.WithFields(log.Fields{
 			"context": "backup_api",
 		}).WithError(err).Error("failed to restore backup")
-	}
-
-	// Without a project nothing was created; with one, a failed step is a partial success.
-	if err != nil && p == nil {
+		if cleanup, ok := errors.AsType[*projectService.CleanupError](err); ok {
+			writeCleanupFailure(w, cleanup.Err, cleanup.ProjectID)
+			return
+		}
+		if _, ok := errors.AsType[*common_errors.ValidationError](err); ok {
+			helpers.WriteErrorStatus(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		helpers.WriteError(w, err)
 		return
 	}
 
-	integrationAliases := len(backup.IntegrationAliases)
-	for _, integration := range backup.Integration {
-		integrationAliases += len(integration.Aliases)
+	if len(backup.Schedules) > 0 {
+		refreshSchedulePool(r)
 	}
 
-	event := audit.Event{
+	endpointAliases := 0
+	for _, endpoint := range backup.Endpoints {
+		endpointAliases += len(endpoint.Aliases)
+	}
+
+	helpers.Audit(r).Record(r.Context(), audit.Event{
 		Kind:      audit.ResourceProjectBackupRestore,
 		Target:    audit.ResourceTarget(audit.TargetProject, p.ID, p.Name),
 		ProjectID: p.ID,
-	}
-	metadata := audit.BackupRestoreMetadata{Objects: map[string]int{
-		"templates":           len(backup.Templates),
-		"repositories":        len(backup.Repositories),
-		"host_configs":        len(backup.HostConfigs),
-		"keys":                len(backup.Keys),
-		"views":               len(backup.Views),
-		"inventories":         len(backup.Inventories),
-		"environments":        len(backup.Environments),
-		"integrations":        len(backup.Integration),
-		"integration_aliases": integrationAliases,
-		"schedules":           len(backup.Schedules),
-		"secret_storages":     len(backup.SecretStorages),
-		"roles":               len(backup.Roles),
-		"runners":             len(backup.Runners),
-		"workflows":           len(backup.Workflows),
-	}}
-
-	if err != nil {
-		event.Reason = audit.ReasonRestoreFailed
-		metadata.Partial = true
-	}
-	event.Metadata = metadata
-	helpers.Audit(r).Record(r.Context(), event)
-
-	if err != nil {
-		helpers.WriteError(w, err)
-		return
-	}
+		Metadata: audit.BackupRestoreMetadata{Objects: map[string]int{
+			"templates":          len(backup.Templates),
+			"repositories":       len(backup.Repositories),
+			"host_configs":       len(backup.HostConfigs),
+			"keys":               len(backup.Keys),
+			"views":              len(backup.Views),
+			"inventories":        len(backup.Inventories),
+			"environments":       len(backup.Environments),
+			"endpoints":          len(backup.Endpoints),
+			"endpoint_aliases":   endpointAliases,
+			"integration_groups": len(backup.IntegrationGroups),
+			"integrations":       len(backup.Integration),
+			"schedules":          len(backup.Schedules),
+			"secret_storages":    len(backup.SecretStorages),
+			"roles":              len(backup.Roles),
+			"runners":            len(backup.Runners),
+			"workflows":          len(backup.Workflows),
+		}},
+	})
 
 	helpers.WriteJSON(w, http.StatusOK, p)
 }

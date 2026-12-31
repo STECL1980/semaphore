@@ -56,11 +56,11 @@ func (c *IntegrationController) workflowTargetAllowed(w http.ResponseWriter, r *
 	return true
 }
 
-// integrationMetadata names what the integration starts. An integration has
-// exactly one target (Integration.Validate and the store enforce it), so one
-// of the two ids is recorded, never both.
+// integrationMetadata names the integration's group and what it starts. An
+// integration has exactly one target (Integration.Validate and the store
+// enforce it), so one of the two ids is recorded, never both.
 func integrationMetadata(integration db.Integration) audit.IntegrationMetadata {
-	metadata := audit.IntegrationMetadata{AuthMethod: string(integration.AuthMethod)}
+	metadata := audit.IntegrationMetadata{GroupID: integration.GroupID}
 	if integration.RunsWorkflow() {
 		metadata.WorkflowID = *integration.WorkflowID
 	} else if integration.TemplateID != nil {
@@ -172,7 +172,6 @@ func (c *IntegrationController) AddIntegration(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// auth_method=none lets anyone start the template, which is what SIEM rules look for.
 	helpers.Audit(r).Record(r.Context(), audit.Event{
 		Kind:      audit.ResourceIntegrationCreate,
 		Target:    audit.ResourceTarget(audit.TargetIntegration, newIntegration.ID, newIntegration.Name),

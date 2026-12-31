@@ -34,12 +34,15 @@ export default {
     needReset: Boolean, // flag which signal about user want to reset form
   },
 
+  emits: ['error', 'save'],
+
   data() {
     return {
       item: null,
       formValid: false,
       formError: null,
       formSaving: false,
+      loads: 0,
     };
   },
 
@@ -105,15 +108,25 @@ export default {
 
     async loadData() {
       this.formError = null;
+      this.loads += 1;
+      const load = this.loads;
       try {
         await this.beforeLoadData();
 
-        this.item = this.isNew
+        const item = this.isNew
           ? this.getNewItem()
           : await this.loadEndpoint(this.getSingleItemUrl());
+        // The dialog was reopened before this answer came.
+        if (load !== this.loads) {
+          return;
+        }
+        this.item = item;
 
         await this.afterLoadData();
       } catch (err) {
+        if (load !== this.loads) {
+          return;
+        }
         this.formError = getErrorMessage(err);
         this.$emit('error', {
           message: this.formError,
@@ -146,7 +159,8 @@ export default {
     async save(data = {}) {
       this.formError = null;
 
-      if (!this.$refs.form.validate()) {
+      const { valid } = await this.$refs.form.validate();
+      if (!valid) {
         this.$emit('error', {});
         return null;
       }

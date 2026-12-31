@@ -83,6 +83,7 @@ func Route(
 	workflowStore db.WorkflowManager,
 	roleMappingStore db.RoleMappingStore,
 	ansibleTaskRepo db.AnsibleTaskRepository,
+	hostRepo db.HostRepository,
 	taskPool *taskServices.TaskPool,
 	projectService server.ProjectService,
 	integrationService server.IntegrationService,
@@ -94,6 +95,7 @@ func Route(
 	subscriptionService pro_interfaces.SubscriptionService,
 	jwtSigner jwt.Signer,
 	runnerService server.RunnerService,
+	inventorySourceService *server.InventorySourceService,
 	workflowService pro_interfaces.WorkflowService,
 	appMetrics *metrics.Metrics,
 ) *mux.Router {
@@ -105,6 +107,7 @@ func Route(
 	environmentController := projects.NewEnvironmentController(store, encryptionService, accessKeyService, environmentService, secretStorageService)
 	secretStorageController := projects.NewSecretStorageController(store, secretStorageService)
 	repositoryController := projects.NewRepositoryController(accessKeyInstallationService, encryptionService)
+	inventorySourceController := projects.NewInventorySourceController(inventorySourceService)
 	keyController := projects.NewKeyController(accessKeyService)
 	projectsController := projects.NewProjectsController(accessKeyService)
 	terraformController := proApi.NewTerraformController(encryptionService, terraformStore, store)
@@ -113,17 +116,22 @@ func Route(
 	workflowMiddlewareController := projects.NewWorkflowController(workflowStore)
 	backupController := projects.NewBackupController(workflowStore, subscriptionService)
 	projectIntegrationController := projects.NewIntegrationController(subscriptionService)
+	projectIntegrationCallController := projects.NewIntegrationCallController(subscriptionService)
+	scheduleController := projects.NewScheduleController(subscriptionService)
 	userController := NewUserController(subscriptionService)
+	userTokenController := newUserTokenController(util.MCPEnabled(), subscriptionService)
 	usersController := NewUsersController(subscriptionService)
-	subscriptionController := proApi.NewSubscriptionController(store, store, store, terraformStore)
+	subscriptionController := proApi.NewSubscriptionController(store, store, store, terraformStore, hostRepo)
 	projectRunnerController := proProjects.NewProjectRunnerController(subscriptionService, runnerService)
 	globalRunnerController := NewGlobalRunnerController(runnerService)
 	taskController := projects.NewTaskController(store, ansibleTaskRepo)
+	hostController := proProjects.NewHostController(hostRepo, subscriptionService)
 	rolesController := proApi.NewRolesController(store)
 	globalRolesController := proApi.NewGlobalRolesController(globalRoleStore, store, subscriptionService)
 	roleMappingsController := proApi.NewRoleMappingsController(roleMappingStore, store)
 	auditController := proApi.NewAuditController(store, subscriptionService)
 	templateController := projects.NewTemplateController(store, store)
+	workflowPermController := projects.NewWorkflowPermController(store, subscriptionService)
 	systemInfoController := NewSystemInfoController(subscriptionService)
 
 	r := mux.NewRouter()
@@ -154,6 +162,15 @@ func Route(
 	pingRouter := r.Path(webPath + "api/ping").Subrouter()
 	pingRouter.Use(plainTextMiddleware)
 	pingRouter.Methods("GET", "HEAD").HandlerFunc(pongHandler)
+
+	// MCP checks access itself and answers with its own content types, so it
+	// stays outside the shared /api groups (JSON responses, session and API-token auth).
+	// Its tools call the REST API through r with the token of the MCP request.
+	// Each tool set has its own endpoint, mounted with an exact path, so the REST
+	// route /api/mcp/tools next to them never reaches an MCP handler.
+	mcpController := proApi.NewMCPController(mcpConfig(webPath), store, globalRoleStore, subscriptionService, r)
+	r.Path(webPath + "api/mcp/project").Handler(mcpController.ProjectHandler())
+	r.Path(webPath + "api/mcp/admin").Handler(mcpController.AdminHandler())
 
 	metricsRouter := r.Path(webPath + "api/metrics").Subrouter()
 	metricsRouter.Use(metricsAuthMiddleware)
@@ -201,10 +218,13 @@ func Route(
 
 	authenticatedAPI.Path("/info").HandlerFunc(systemInfoController.GetSystemInfo).Methods("GET", "HEAD")
 
-	authenticatedAPI.Path("/subscription").HandlerFunc(subscriptionController.Activate).Methods("POST")
-	authenticatedAPI.Path("/subscription/refresh").HandlerFunc(subscriptionController.Refresh).Methods("POST")
-	authenticatedAPI.Path("/subscription").HandlerFunc(subscriptionController.GetSubscription).Methods("GET")
-	authenticatedAPI.Path("/subscription").HandlerFunc(subscriptionController.Delete).Methods("DELETE")
+	// The subscription of the instance: reading it returns the key, so every route needs the permission.
+	subscriptionAPI := authenticatedAPI.NewRoute().Subrouter()
+	subscriptionAPI.Use(globalPermissionMiddleware(db.CanManageGlobalSubscription))
+	subscriptionAPI.Path("/subscription").HandlerFunc(subscriptionController.Activate).Methods("POST")
+	subscriptionAPI.Path("/subscription/refresh").HandlerFunc(subscriptionController.Refresh).Methods("POST")
+	subscriptionAPI.Path("/subscription").HandlerFunc(subscriptionController.GetSubscription).Methods("GET")
+	subscriptionAPI.Path("/subscription").HandlerFunc(subscriptionController.Delete).Methods("DELETE")
 
 	authenticatedAPI.Path("/projects").HandlerFunc(projects.GetProjects).Methods("GET", "HEAD")
 	authenticatedAPI.Path("/projects").HandlerFunc(projectsController.AddProject).Methods("POST")
@@ -220,10 +240,15 @@ func Route(
 
 	authenticatedAPI.Path("/apps").HandlerFunc(getApps).Methods("GET", "HEAD")
 
+	// The tools a connection of the signed-in user would get, for the connection tabs; the MCP
+	// controller answers it, as it alone knows the tool sets. The MCP endpoints above match their
+	// exact paths only.
+	authenticatedAPI.Path("/mcp/tools").Handler(mcpController.ToolsHandler()).Methods("GET", "HEAD")
+
 	tokenAPI := authenticatedAPI.PathPrefix("/user").Subrouter()
-	tokenAPI.Path("/tokens").HandlerFunc(getAPITokens).Methods("GET", "HEAD")
-	tokenAPI.Path("/tokens").HandlerFunc(createAPIToken).Methods("POST")
-	tokenAPI.HandleFunc("/tokens/{token_id}", deleteAPIToken).Methods("DELETE")
+	tokenAPI.Path("/tokens").HandlerFunc(userTokenController.GetTokens).Methods("GET", "HEAD")
+	tokenAPI.Path("/tokens").HandlerFunc(userTokenController.CreateToken).Methods("POST")
+	tokenAPI.HandleFunc("/tokens/{token_id}", userTokenController.DeleteToken).Methods("DELETE")
 	tokenAPI.Path("/options").HandlerFunc(getUserOptions).Methods("GET", "HEAD")
 	tokenAPI.Path("/options").HandlerFunc(setUserOption).Methods("POST")
 	tokenAPI.Path("/identities/ldap").HandlerFunc(linkLdapIdentity).Methods("POST")
@@ -261,6 +286,9 @@ func Route(
 
 	systemAPI.Path("/role_mappings").HandlerFunc(roleMappingsController.GetMappings).Methods("GET", "HEAD")
 	systemAPI.Path("/role_mappings").HandlerFunc(roleMappingsController.AddMapping).Methods("POST")
+	systemAPI.Path("/role_mappings/groups").HandlerFunc(roleMappingsController.GetProviderGroups).Methods("GET", "HEAD")
+	systemAPI.Path("/role_mappings/{mapping_id}").HandlerFunc(roleMappingsController.GetMapping).Methods("GET", "HEAD")
+	systemAPI.Path("/role_mappings/{mapping_id}").HandlerFunc(roleMappingsController.UpdateMapping).Methods("PUT")
 	systemAPI.Path("/role_mappings/{mapping_id}").HandlerFunc(roleMappingsController.DeleteMapping).Methods("DELETE")
 
 	appsAPI := systemAPI.PathPrefix("/apps").Subrouter()
@@ -269,6 +297,11 @@ func Route(
 	appsAPI.Path("/{app_id}").HandlerFunc(setApp).Methods("PUT", "POST")
 	appsAPI.Path("/{app_id}/active").HandlerFunc(setAppActive).Methods("POST")
 	appsAPI.Path("/{app_id}").HandlerFunc(deleteApp).Methods("DELETE")
+
+	systemAPI.Path("/hosts").HandlerFunc(hostController.GetHosts).Methods("GET", "HEAD")
+	systemAPI.Path("/hosts/{host_id}").HandlerFunc(hostController.GetHost).Methods("GET", "HEAD")
+	systemAPI.Path("/hosts/{host_id}/tasks").HandlerFunc(hostController.GetHostTasks).Methods("GET", "HEAD")
+	systemAPI.Path("/hosts/{host_id}/decommission").HandlerFunc(hostController.DecommissionHost).Methods("POST")
 
 	systemAPI.Path("/tasks").HandlerFunc(tasks.GetTasks).Methods("GET", "HEAD")
 	tasksAPI := systemAPI.PathPrefix("/tasks").Subrouter()
@@ -341,10 +374,25 @@ func Route(
 
 	//
 	// Project resources CRUD
+	//
+	// Any member reads these: the lists answer only what the member may see
+	projectMemberAPI := authenticatedAPI.PathPrefix("/project/{project_id}").Subrouter()
+	projectMemberAPI.Use(projects.ProjectMiddleware)
+	projectMemberAPI.Path("/role").HandlerFunc(projects.GetUserRole).Methods("GET", "HEAD")
+	projectMemberAPI.Path("/tasks").HandlerFunc(taskController.GetAllTasks).Methods("GET", "HEAD")
+	projectMemberAPI.HandleFunc("/tasks/last", taskController.GetLastTasks).Methods("GET", "HEAD")
+	projectMemberAPI.Path("/stats").HandlerFunc(taskController.GetTaskStats).Methods("GET", "HEAD")
+	projectMemberAPI.Path("/templates").HandlerFunc(projects.GetTemplates).Methods("GET", "HEAD")
+	projectMemberAPI.Path("/workflows").HandlerFunc(workflowController.GetWorkflows).Methods("GET", "HEAD")
+	projectMemberAPI.Path("/views").HandlerFunc(projects.GetViews).Methods("GET", "HEAD")
+	projectMemberAPI.Path("/roles/all").HandlerFunc(rolesController.GetProjectAndSharedRoles).Methods("GET", "HEAD")
+
+	projectMemberViews := projectMemberAPI.PathPrefix("/views").Subrouter()
+	projectMemberViews.Use(projects.ViewMiddleware)
+	projectMemberViews.HandleFunc("/{view_id}/templates", projects.GetViewTemplates).Methods("GET", "HEAD")
+
 	projectUserAPI := authenticatedAPI.PathPrefix("/project/{project_id}").Subrouter()
 	projectUserAPI.Use(projects.ProjectMiddleware, projects.GetMustCanMiddleware(db.CanManageProjectResources))
-
-	projectUserAPI.Path("/role").HandlerFunc(projects.GetUserRole).Methods("GET", "HEAD")
 
 	projectUserAPI.Path("/events").HandlerFunc(getAllEvents).Methods("GET", "HEAD")
 	projectUserAPI.HandleFunc("/events/last", getLastEvents).Methods("GET", "HEAD")
@@ -369,24 +417,19 @@ func Route(
 	projectUserAPI.Path("/environment").HandlerFunc(projects.GetEnvironment).Methods("GET", "HEAD")
 	projectUserAPI.Path("/environment").HandlerFunc(environmentController.AddEnvironment).Methods("POST")
 
-	projectUserAPI.Path("/tasks").HandlerFunc(taskController.GetAllTasks).Methods("GET", "HEAD")
-	projectUserAPI.HandleFunc("/tasks/last", taskController.GetLastTasks).Methods("GET", "HEAD")
-
-	projectUserAPI.Path("/stats").HandlerFunc(taskController.GetTaskStats).Methods("GET", "HEAD")
-
-	projectUserAPI.Path("/templates").HandlerFunc(projects.GetTemplates).Methods("GET", "HEAD")
 	projectUserAPI.Path("/templates").HandlerFunc(projects.AddTemplate).Methods("POST")
-	projectUserAPI.Path("/workflows").HandlerFunc(workflowController.GetWorkflows).Methods("GET", "HEAD")
-	projectUserAPI.Path("/workflows").HandlerFunc(workflowController.AddWorkflow).Methods("POST")
 
 	projectUserAPI.Path("/schedules").HandlerFunc(projects.GetProjectSchedules).Methods("GET", "HEAD")
-	projectUserAPI.Path("/schedules").HandlerFunc(projects.AddSchedule).Methods("POST")
+	projectUserAPI.Path("/schedules").HandlerFunc(scheduleController.AddSchedule).Methods("POST")
 	projectUserAPI.Path("/schedules/validate").HandlerFunc(projects.ValidateScheduleCronFormat).Methods("POST")
 
-	projectUserAPI.Path("/views").HandlerFunc(projects.GetViews).Methods("GET", "HEAD")
 	projectUserAPI.Path("/views").HandlerFunc(projects.AddView).Methods("POST")
 	projectUserAPI.Path("/views/positions").HandlerFunc(projects.SetViewPositions).Methods("POST")
 
+	projectUserAPI.Path("/endpoints").HandlerFunc(projects.GetEndpoints).Methods("GET", "HEAD")
+	projectUserAPI.Path("/endpoints").HandlerFunc(projects.AddEndpoint).Methods("POST")
+	projectUserAPI.Path("/integration_groups").HandlerFunc(projects.GetIntegrationGroups).Methods("GET", "HEAD")
+	projectUserAPI.Path("/integration_groups").HandlerFunc(projects.AddIntegrationGroup).Methods("POST")
 	projectUserAPI.Path("/integrations").HandlerFunc(projects.GetIntegrations).Methods("GET", "HEAD")
 	projectUserAPI.Path("/integrations").HandlerFunc(projectIntegrationController.AddIntegration).Methods("POST")
 	projectUserAPI.Path("/backup").HandlerFunc(backupController.GetBackup).Methods("GET", "HEAD")
@@ -406,7 +449,6 @@ func Route(
 	projectRunnersAPI.Path("/{runner_id}/cache").HandlerFunc(projectRunnerController.ClearRunnerCache).Methods("DELETE")
 
 	projectUserAPI.Path("/roles").HandlerFunc(rolesController.GetProjectRoles).Methods("GET", "HEAD")
-	projectUserAPI.Path("/roles/all").HandlerFunc(rolesController.GetProjectAndSharedRoles).Methods("GET", "HEAD")
 	projectUserAPI.Path("/roles").HandlerFunc(rolesController.AddProjectRole).Methods("POST")
 
 	projectRolesAPI := projectUserAPI.PathPrefix("/roles").Subrouter()
@@ -486,6 +528,30 @@ func Route(
 	projectInventoryManagement.HandleFunc("/{inventory_id}", projects.UpdateInventory).Methods("PUT")
 	projectInventoryManagement.HandleFunc("/{inventory_id}", projects.RemoveInventory).Methods("DELETE")
 
+	projectInventoryManagement.HandleFunc("/{inventory_id}/variables", projects.SetInventoryVariables).Methods("PUT")
+
+	projectInventoryManagement.HandleFunc("/{inventory_id}/hosts", projects.GetInventoryHosts).Methods("GET", "HEAD")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/hosts", projects.AddInventoryHost).Methods("POST")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/hosts/{inventory_host_id}", projects.GetInventoryHost).Methods("GET", "HEAD")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/hosts/{inventory_host_id}", projects.UpdateInventoryHost).Methods("PUT")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/hosts/{inventory_host_id}", projects.RemoveInventoryHost).Methods("DELETE")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/hosts/{inventory_host_id}/enabled", projects.SetInventoryHostEnabled).Methods("PUT")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/host_groups", projects.SetInventoryHostGroups).Methods("PUT")
+
+	projectInventoryManagement.HandleFunc("/{inventory_id}/groups", projects.GetInventoryGroups).Methods("GET", "HEAD")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/groups", projects.AddInventoryGroup).Methods("POST")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/groups/{inventory_group_id}", projects.GetInventoryGroup).Methods("GET", "HEAD")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/groups/{inventory_group_id}", projects.UpdateInventoryGroup).Methods("PUT")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/groups/{inventory_group_id}", projects.RemoveInventoryGroup).Methods("DELETE")
+
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources", inventorySourceController.GetInventorySources).Methods("GET", "HEAD")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources", inventorySourceController.AddInventorySource).Methods("POST")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources/check", inventorySourceController.CheckInventorySource).Methods("POST")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources/{inventory_source_id}", inventorySourceController.GetInventorySource).Methods("GET", "HEAD")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources/{inventory_source_id}", inventorySourceController.UpdateInventorySource).Methods("PUT")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources/{inventory_source_id}", inventorySourceController.RemoveInventorySource).Methods("DELETE")
+	projectInventoryManagement.HandleFunc("/{inventory_id}/sources/{inventory_source_id}/sync", inventorySourceController.SyncInventorySource).Methods("POST")
+
 	projectInventoryManagement.HandleFunc("/{inventory_id}/terraform/aliases", terraformInventoryController.GetTerraformInventoryAliases).Methods("GET", "HEAD")
 	projectInventoryManagement.HandleFunc("/{inventory_id}/terraform/aliases", terraformInventoryController.AddTerraformInventoryAlias).Methods("POST")
 	projectInventoryManagement.HandleFunc("/{inventory_id}/terraform/aliases/{alias_id}", terraformInventoryController.GetTerraformInventoryAlias).Methods("GET")
@@ -506,8 +572,10 @@ func Route(
 	projectEnvManagement.HandleFunc("/{environment_id}", environmentController.RemoveEnvironment).Methods("DELETE")
 	projectEnvManagement.HandleFunc("/{environment_id}/sync", environmentController.SyncEnvironment).Methods("POST")
 
-	projectTmplManagement := projectUserAPI.PathPrefix("/templates").Subrouter()
-	projectTmplManagement.Use(projects.TemplatesMiddleware)
+	//
+	// Objects load before the verb check: a template, workflow or task the member may not read is not there
+	projectTmplManagement := authenticatedAPI.PathPrefix("/project/{project_id}/templates").Subrouter()
+	projectTmplManagement.Use(projects.ProjectMiddleware, projects.TemplatesMiddleware, projects.GetMustCanMiddleware(db.CanManageProjectResources))
 
 	projectTmplManagement.HandleFunc("/{template_id}", projects.UpdateTemplate).Methods("PUT")
 	projectTmplManagement.HandleFunc("/{template_id}/description", projects.UpdateTemplateDescription).Methods("PUT")
@@ -532,16 +600,28 @@ func Route(
 	projectTmplInvManagement.HandleFunc("/{inventory_id}/attach", projects.AttachInventory).Methods("POST")
 	projectTmplInvManagement.HandleFunc("/{inventory_id}/detach", projects.DetachInventory).Methods("POST")
 
-	projectWorkflowManagement := projectUserAPI.PathPrefix("/workflows").Subrouter()
-	projectWorkflowManagement.Use(workflowMiddlewareController.WorkflowsMiddleware)
+	//
+	// Workflows have verbs of their own
+	projectWorkflowAPI := authenticatedAPI.PathPrefix("/project/{project_id}").Subrouter()
+	projectWorkflowAPI.Use(projects.ProjectMiddleware, projects.GetMustCanMiddleware(db.CanEditWorkflows))
+	projectWorkflowAPI.Path("/workflows").HandlerFunc(workflowController.AddWorkflow).Methods("POST")
+
+	projectWorkflowManagement := authenticatedAPI.PathPrefix("/project/{project_id}/workflows").Subrouter()
+	projectWorkflowManagement.Use(projects.ProjectMiddleware, workflowMiddlewareController.WorkflowsMiddleware, projects.GetMustCanMiddleware(db.CanEditWorkflows))
 	projectWorkflowManagement.HandleFunc("/{workflow_id}", workflowController.UpdateWorkflow).Methods("PUT")
 	projectWorkflowManagement.HandleFunc("/{workflow_id}", workflowController.RemoveWorkflow).Methods("DELETE")
 	projectWorkflowManagement.HandleFunc("/{workflow_id}", workflowController.GetWorkflow).Methods("GET")
 	projectWorkflowManagement.HandleFunc("/{workflow_id}/revisions", workflowController.GetWorkflowRevisions).Methods("GET", "HEAD")
 	projectWorkflowManagement.HandleFunc("/{workflow_id}/revisions/{revision_id}", workflowController.GetWorkflowRevision).Methods("GET", "HEAD")
 
+	projectWorkflowManagement.HandleFunc("/{workflow_id}/perms", workflowPermController.GetWorkflowPerms).Methods("GET")
+	projectWorkflowManagement.HandleFunc("/{workflow_id}/perms", workflowPermController.AddWorkflowPerm).Methods("POST")
+	projectWorkflowManagement.HandleFunc("/{workflow_id}/perms/{perm_id}", workflowPermController.GetWorkflowPerm).Methods("GET")
+	projectWorkflowManagement.HandleFunc("/{workflow_id}/perms/{perm_id}", workflowPermController.UpdateWorkflowPerm).Methods("PUT")
+	projectWorkflowManagement.HandleFunc("/{workflow_id}/perms/{perm_id}", workflowPermController.DeleteWorkflowPerm).Methods("DELETE")
+
 	projectWorkflowRunAPI := authenticatedAPI.PathPrefix("/project/{project_id}/workflows").Subrouter()
-	projectWorkflowRunAPI.Use(projects.ProjectMiddleware, workflowMiddlewareController.WorkflowsMiddleware, projects.GetMustCanMiddleware(db.CanRunProjectTasks))
+	projectWorkflowRunAPI.Use(projects.ProjectMiddleware, workflowMiddlewareController.WorkflowsMiddleware, projects.GetMustCanMiddleware(db.CanRunWorkflows))
 	projectWorkflowRunAPI.HandleFunc("/{workflow_id}/runs", workflowController.RunWorkflow).Methods("POST")
 	projectWorkflowRunAPI.HandleFunc("/{workflow_id}/runs", workflowController.GetWorkflowRuns).Methods("GET", "HEAD")
 
@@ -549,12 +629,16 @@ func Route(
 	projectWorkflowRunManagement.Use(workflowMiddlewareController.WorkflowRunsMiddleware)
 	projectWorkflowRunManagement.HandleFunc("/{run_id}", workflowController.GetWorkflowRun).Methods("GET", "HEAD")
 	projectWorkflowRunManagement.HandleFunc("/{run_id}/stop", workflowController.StopWorkflowRun).Methods("POST")
+	projectWorkflowRunManagement.HandleFunc("/{run_id}/rerun", workflowController.RerunWorkflowRun).Methods("POST")
 	projectWorkflowRunManagement.HandleFunc("/{run_id}/artifacts", workflowController.GetWorkflowRunArtifacts).Methods("GET", "HEAD")
 	projectWorkflowRunManagement.HandleFunc("/{run_id}/approvals", workflowController.GetWorkflowApprovals).Methods("GET", "HEAD")
-	projectWorkflowRunManagement.HandleFunc("/{run_id}/approvals/{node_id}", workflowController.ResolveWorkflowApproval).Methods("POST")
 
-	projectTaskManagement := projectUserAPI.PathPrefix("/tasks").Subrouter()
-	projectTaskManagement.Use(taskController.GetTaskMiddleware)
+	projectWorkflowApprovalAPI := authenticatedAPI.PathPrefix("/project/{project_id}/workflows/{workflow_id}/runs/{run_id}/approvals").Subrouter()
+	projectWorkflowApprovalAPI.Use(projects.ProjectMiddleware, workflowMiddlewareController.WorkflowsMiddleware, workflowMiddlewareController.WorkflowRunsMiddleware, projects.GetMustCanMiddleware(db.CanApproveWorkflows))
+	projectWorkflowApprovalAPI.HandleFunc("/{node_id}", workflowController.ResolveWorkflowApproval).Methods("POST")
+
+	projectTaskManagement := authenticatedAPI.PathPrefix("/project/{project_id}/tasks").Subrouter()
+	projectTaskManagement.Use(projects.ProjectMiddleware, taskController.GetTaskMiddleware, taskController.GetTaskPermissionsMiddleware, projects.GetMustCanMiddleware(db.CanManageProjectResources))
 
 	projectTaskManagement.HandleFunc("/{task_id}/output", taskController.GetTaskOutput).Methods("GET", "HEAD")
 	projectTaskManagement.HandleFunc("/{task_id}/raw_output", taskController.GetTaskRawOutput).Methods("GET", "HEAD")
@@ -564,10 +648,16 @@ func Route(
 	projectTaskManagement.HandleFunc("/{task_id}/ansible/hosts", taskController.GetAnsibleTaskHosts).Methods("GET", "HEAD")
 	projectTaskManagement.HandleFunc("/{task_id}/ansible/errors", taskController.GetAnsibleTaskErrors).Methods("GET", "HEAD")
 
+	projectHostsAPI := authenticatedAPI.PathPrefix("/project/{project_id}/hosts").Subrouter()
+	projectHostsAPI.Use(projects.ProjectMiddleware, projects.GetMustCanMiddleware(db.CanReadProject))
+	projectHostsAPI.HandleFunc("", hostController.GetProjectHosts).Methods("GET", "HEAD")
+	projectHostsAPI.HandleFunc("/{host_id}", hostController.GetProjectHost).Methods("GET", "HEAD")
+	projectHostsAPI.HandleFunc("/{host_id}/tasks", hostController.GetProjectHostTasks).Methods("GET", "HEAD")
+
 	projectScheduleManagement := projectUserAPI.PathPrefix("/schedules").Subrouter()
 	projectScheduleManagement.Use(projects.SchedulesMiddleware)
 	projectScheduleManagement.HandleFunc("/{schedule_id}", projects.GetSchedule).Methods("GET", "HEAD")
-	projectScheduleManagement.HandleFunc("/{schedule_id}", projects.UpdateSchedule).Methods("PUT")
+	projectScheduleManagement.HandleFunc("/{schedule_id}", scheduleController.UpdateSchedule).Methods("PUT")
 	projectScheduleManagement.HandleFunc("/{schedule_id}/active", projects.SetScheduleActive).Methods("PUT")
 	projectScheduleManagement.HandleFunc("/{schedule_id}", projects.RemoveSchedule).Methods("DELETE")
 
@@ -576,13 +666,33 @@ func Route(
 	projectViewManagement.HandleFunc("/{view_id}", projects.GetViews).Methods("GET", "HEAD")
 	projectViewManagement.HandleFunc("/{view_id}", projects.UpdateView).Methods("PUT")
 	projectViewManagement.HandleFunc("/{view_id}", projects.RemoveView).Methods("DELETE")
-	projectViewManagement.HandleFunc("/{view_id}/templates", projects.GetViewTemplates).Methods("GET", "HEAD")
 
-	projectIntegrationsAliasAPI := projectUserAPI.PathPrefix("/integrations").Subrouter()
-	projectIntegrationsAliasAPI.Use(projects.ProjectMiddleware)
-	projectIntegrationsAliasAPI.HandleFunc("/aliases", projects.GetIntegrationAlias).Methods("GET", "HEAD")
-	projectIntegrationsAliasAPI.HandleFunc("/aliases", projects.AddIntegrationAlias).Methods("POST")
-	projectIntegrationsAliasAPI.HandleFunc("/aliases/{alias_id}", projects.RemoveIntegrationAlias).Methods("DELETE")
+	// Webhook endpoints: the public URLs (aliases) and the auth they are checked with.
+	projectEndpointsAPI := projectUserAPI.PathPrefix("/endpoints").Subrouter()
+	projectEndpointsAPI.Use(projects.ProjectMiddleware, projects.EndpointMiddleware)
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}", projects.GetEndpoint).Methods("GET", "HEAD")
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}", projects.UpdateEndpoint).Methods("PUT")
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}", projects.DeleteEndpoint).Methods("DELETE")
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}/refs", projects.GetEndpointRefs).Methods("GET", "HEAD")
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}/aliases", projects.GetEndpointAliases).Methods("GET", "HEAD")
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}/aliases", projects.AddEndpointAlias).Methods("POST")
+	projectEndpointsAPI.HandleFunc("/{endpoint_id}/aliases/{alias_id}", projects.RemoveEndpointAlias).Methods("DELETE")
+
+	// Integration groups: the integrations that run from one endpoint. A separate
+	// prefix, so "groups" is never read as an integration id.
+	projectIntegrationGroupsAPI := projectUserAPI.PathPrefix("/integration_groups").Subrouter()
+	projectIntegrationGroupsAPI.Use(projects.ProjectMiddleware, projects.IntegrationGroupMiddleware)
+	projectIntegrationGroupsAPI.HandleFunc("/{group_id}", projects.GetIntegrationGroup).Methods("GET", "HEAD")
+	projectIntegrationGroupsAPI.HandleFunc("/{group_id}", projects.UpdateIntegrationGroup).Methods("PUT")
+	projectIntegrationGroupsAPI.HandleFunc("/{group_id}", projects.DeleteIntegrationGroup).Methods("DELETE")
+	projectIntegrationGroupsAPI.HandleFunc("/{group_id}/refs", projects.GetIntegrationGroupRefs).Methods("GET", "HEAD")
+	projectIntegrationGroupsAPI.HandleFunc("/{group_id}/integrations", projects.GetIntegrationGroupIntegrations).Methods("GET", "HEAD")
+
+	// The call history is project-wide, so it must stay out of the {integration_id} subrouter below.
+	projectIntegrationCallsAPI := projectUserAPI.PathPrefix("/integrations").Subrouter()
+	projectIntegrationCallsAPI.Use(projects.ProjectMiddleware)
+	projectIntegrationCallsAPI.HandleFunc("/calls", projectIntegrationCallController.GetIntegrationCalls).Methods("GET", "HEAD")
+	projectIntegrationCallsAPI.HandleFunc("/calls/{call_id}", projectIntegrationCallController.GetIntegrationCall).Methods("GET", "HEAD")
 
 	projectIntegrationsAPI := projectUserAPI.PathPrefix("/integrations").Subrouter()
 	projectIntegrationsAPI.Use(projects.ProjectMiddleware, projects.IntegrationMiddleware)
@@ -594,9 +704,6 @@ func Route(
 	projectIntegrationsAPI.HandleFunc("/{integration_id}/matchers", projects.AddIntegrationMatcher).Methods("POST")
 	projectIntegrationsAPI.HandleFunc("/{integration_id}/values", projects.GetIntegrationExtractValues).Methods("GET", "HEAD")
 	projectIntegrationsAPI.HandleFunc("/{integration_id}/values", projects.AddIntegrationExtractValue).Methods("POST")
-	projectIntegrationsAPI.HandleFunc("/{integration_id}/aliases", projects.GetIntegrationAlias).Methods("GET", "HEAD")
-	projectIntegrationsAPI.HandleFunc("/{integration_id}/aliases", projects.AddIntegrationAlias).Methods("POST")
-	projectIntegrationsAPI.HandleFunc("/{integration_id}/aliases/{alias_id}", projects.RemoveIntegrationAlias).Methods("DELETE")
 
 	projectIntegrationsAPI.HandleFunc("/{integration_id}/matchers/{matcher_id}", projects.GetIntegrationMatcher).Methods("GET", "HEAD")
 	projectIntegrationsAPI.HandleFunc("/{integration_id}/matchers/{matcher_id}", projects.UpdateIntegrationMatcher).Methods("PUT")
@@ -733,4 +840,18 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string) {
 			res,
 		),
 	)
+}
+
+// mcpConfig is what the built-in MCP server takes from the configuration at start.
+func mcpConfig(webPath string) pro_interfaces.MCPConfig {
+	config := pro_interfaces.MCPConfig{
+		Enabled:                  util.MCPEnabled(),
+		WebPath:                  webPath,
+		WebHost:                  util.Config.WebHost,
+		NonAdminCanCreateProject: util.Config.NonAdminCanCreateProject,
+	}
+	if util.Config.Schedule != nil {
+		config.ScheduleTimezone = util.Config.Schedule.Timezone
+	}
+	return config
 }
